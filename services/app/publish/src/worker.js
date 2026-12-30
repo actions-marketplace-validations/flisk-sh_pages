@@ -6,6 +6,7 @@
 // roadmap's own data, so a visitor only ever sends Markdown or ratings, never markup of their own.
 //   DELETE /v1/spaces/<id>   Bearer <token>  → 202 {id}                            take it down
 //   GET    /manage/<id>#<token>   a page with the link and a delete button (the token stays in the fragment)
+//   POST   /v1/report        (form or JSON) → 202: a report about a page, locked and passed to a person (src/report.js)
 //
 // A developer CV needs a GitHub sign-in: one CV per account, at /@<login>/cv/. (Anonymous CVs are refused; the ones
 // published before that rule can still be updated or deleted with their key.)
@@ -32,6 +33,10 @@
 // Settings (wrangler.toml [vars]): PAGES_REPO, PAGES_ORIGIN, PUBLISH_ORIGIN, ALLOWED_ORIGINS (comma-separated),
 // MAX_PER_IP_HOUR, MAX_PER_IP_DAY, MAX_PER_HOUR, MAX_CI_PER_HOUR, MAX_CI_PER_DAY. Secret: GITHUB_TOKEN (fine-grained, flisk-sh/pages only,
 // Contents: read and write, which repository_dispatch needs).
+import { handleReport } from "./report.js";
+
+
+import { withSecurityHeaders } from "./security-headers.js";
 
 export const MAX_MARKDOWN_BYTES = 40_000;
 const ID = /^[a-z0-9]{10}$/;
@@ -55,13 +60,51 @@ export async function sha256(text) {
 	return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** A paragraph with its inline code taken out: each run of backticks pairs with the next run of the same length. */
+function withoutSpans(paragraph) {
+	const parts = paragraph.split(/(`+)/); // text, run, text, run, …
+	const next = [];
+	const seen = new Map();
+	for (let i = parts.length - 2; i > 0; i -= 2) {
+		next[i] = seen.get(parts[i].length);
+		seen.set(parts[i].length, i);
+	}
+	let out = "";
+	for (let i = 0; i < parts.length; i++) {
+		if (next[i]) {
+			out += " ";
+			i = next[i];
+		} else out += parts[i];
+	}
+	return out;
+}
+
+/**
+ * Markdown without its fenced blocks and inline code: those show as text, never as markup, so a tutorial may quote a
+ * <script> tag. This only decides what to refuse early; the renderer's sanitizer is what removes such tags from the
+ * page. One pass, no backtracking: the text comes from anyone.
+ */
+function withoutCode(markdown) {
+	let fence = "";
+	const prose = [];
+	for (const line of markdown.split("\n")) {
+		const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+		if (fence) {
+			if (mark?.[1].startsWith(fence) && !line.slice(mark[0].length).trim()) fence = "";
+		} else if (mark) fence = mark[1];
+		else prose.push(line);
+	}
+	return prose.join("\n").split(/\n[ \t\r]*\n/).map(withoutSpans).join("\n\n");
+}
+
 /** What a visitor may publish this way: Markdown only (rendered sanitized, no scripts), within the size cap. */
 export function checkMarkdown(markdown) {
 	if (typeof markdown !== "string" || !markdown.trim()) return "markdown is required";
 	if (new TextEncoder().encode(markdown).length > MAX_MARKDOWN_BYTES)
 		return `markdown is over ${MAX_MARKDOWN_BYTES / 1000} KB`;
-	if (/<\s*(script|iframe|form|object|embed)\b/i.test(markdown)) return "markdown may not contain scripts, frames or forms";
-	if (/<input[^>]+type\s*=\s*["']?password/i.test(markdown)) return "markdown may not contain a password field";
+	const text = withoutCode(markdown);
+	if (/<\s*(script|iframe|form|object|embed)\b/i.test(text)) return "markdown may not contain scripts, frames or forms";
+	if (/<input[^>]+type\s*=\s*["']?password/i.test(text)) return "markdown may not contain a password field";
 	return "";
 }
 
@@ -129,6 +172,20 @@ async function overLimit(env, origin, ip, perHour = Number(env.MAX_PER_IP_HOUR ?
 	return false;
 }
 
+// Reports have their own counters, so a flood of them cannot use up the publishing budget (and the other way round).
+async function reportLimited(env, origin, ip) {
+	const hour = Math.floor(Date.now() / 3_600_000);
+	const day = Math.floor(Date.now() / 86_400_000);
+	const keys = [
+		[`rep-${ip}-h${hour}`, Number(env.MAX_REPORTS_PER_IP_HOUR ?? 3), 3600],
+		[`rep-${ip}-d${day}`, Number(env.MAX_REPORTS_PER_IP_DAY ?? 10), 86400],
+		[`rep-all-h${hour}`, Number(env.MAX_REPORTS_PER_HOUR ?? 60), 3600],
+	];
+	for (const [key, max] of keys) if ((await count(origin, key)) >= max) return true;
+	for (const [key, , ttl] of keys) await bump(origin, key, ttl);
+	return false;
+}
+
 async function dispatch(env, payload, fetcher = fetch) {
 	const res = await fetcher(`https://api.github.com/repos/${env.PAGES_REPO}/dispatches`, {
 		method: "POST",
@@ -141,6 +198,23 @@ async function dispatch(env, payload, fetcher = fetch) {
 		body: JSON.stringify({ event_type: "pages-anon", client_payload: payload }),
 	});
 	return res.status === 204;
+}
+
+/**
+ * Whether the space's branch holds another key's hash. Not knowing (not committed yet, GitHub unreachable) is false:
+ * the workflow compares again before it changes anything.
+ */
+async function wrongKey(env, fetcher, id, hash) {
+	try {
+		const res = await fetcher(`https://api.github.com/repos/${env.PAGES_REPO}/commits/space/anon/${id}`, {
+			headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "pages-publish-worker" },
+		});
+		if (res.status !== 200) return false;
+		const held = /^Pages-Edit-Hash: ([a-f0-9]{64})$/m.exec((await res.json()).commit?.message ?? "")?.[1];
+		return Boolean(held) && held !== hash;
+	} catch {
+		return false;
+	}
 }
 
 const bearer = (request) => (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -156,7 +230,8 @@ async function readJson(request) {
 export function managePage(env, id) {
 	const url = `${env.PAGES_ORIGIN}/@anon/${id}/`;
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Manage your space</title>
-<style>body{margin:0;background:#fbfaf7;color:#1d1c1a;font:16px/1.55 ui-sans-serif,system-ui,sans-serif}main{max-width:620px;margin:0 auto;padding:56px 18px}h1{font-size:32px;letter-spacing:-.02em;margin:0 0 8px}p{color:#6b6862}a{color:#2d4cc8}code{background:#fff;border:1px solid #e6e2da;border-radius:6px;padding:2px 6px}button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:11px 18px;background:#b3261e;color:#fff;cursor:pointer}#msg{font-weight:600;color:#1d1c1a}</style></head>
+<link rel="stylesheet" href="https://flisk.si/assets/fonts/flisk-sans.css?v=1">
+<style>body{margin:0;background:#fbfaf7;color:#1d1c1a;font:400 16px/1.55 "Flisk Sans",ui-sans-serif,system-ui,sans-serif}main{max-width:620px;margin:0 auto;padding:56px 18px}h1{font-size:32px;font-weight:450;letter-spacing:-.016em;margin:0 0 8px}p{color:#5a5750}a{color:#2d4cc8}code{background:#fff;border:1px solid #e6e2da;border-radius:6px;padding:2px 6px}button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:11px 18px;background:#b3261e;color:#fff;cursor:pointer}#msg{font-weight:600;color:#1d1c1a}</style><script src="https://flisk.si/assets/bar.js" defer></script><script src="https://flisk.si/assets/footer.js" defer></script></head>
 <body><main><h1>Your space</h1><p><a href="${url}">${url}</a></p><p>Keep this page's address: it holds the key that deletes or updates the space. Anyone with it can.</p>
 <p><button id="del">Delete this space</button></p><p id="msg"></p></main>
 <script>
@@ -263,7 +338,7 @@ async function ownSpace(request, env, fetcher, headers, url) {
 		if (problem || !c.cv) return json({ error: problem || "send a cv" }, 400, headers);
 		content = c;
 	}
-	const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+	const ip = clientIp(request);
 	if (await overLimit(env, url.origin, ip)) return json({ error: "Too many changes from here; try again in an hour." }, 429, headers);
 	const op = request.method === "PUT" ? "save" : "remove";
 	if (!(await dispatch(env, { op, owner: login, ...content }, fetcher)))
@@ -431,6 +506,18 @@ async function ciPublish(request, env, fetcher, headers, url) {
 
 export const ROBOTS = "User-agent: *\nDisallow: /\n";
 
+/**
+ * Who is asking, for the per-address limits. Cloudflare's edge puts the address in cf-connecting-ip on every request
+ * from the internet and replaces one a caller sends. A call from another Worker in this account, through a service
+ * binding, has none, so only such a call can name the person it acts for (the Pages MCP does). An outside caller who
+ * sends x-pages-client-ip still has cf-connecting-ip, which wins.
+ */
+export function clientIp(request) {
+	const edge = request.headers.get("cf-connecting-ip");
+	if (edge) return edge;
+	return request.headers.get("x-pages-client-ip")?.slice(0, 64) || "unknown";
+}
+
 export async function handle(request, env, fetcher = fetch) {
 	const url = new URL(request.url);
 	const origin = url.origin;
@@ -438,7 +525,7 @@ export async function handle(request, env, fetcher = fetch) {
 	if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
 
 	if (request.method === "GET" && url.pathname === "/")
-		return Response.redirect(`${env.PAGES_ORIGIN}/about`, 302);
+		return Response.redirect(`${env.PAGES_ORIGIN}/about`, 301);
 	if (request.method === "GET" && url.pathname === "/health") return json({ ok: true }, 200);
 	// Nothing here is a page to crawl. GPTBot followed sign-in links from tools.flisk.si into /auth/github ~1,600 times a
 	// day (each a Worker request out of the account's free 100,000), because this host had no robots.txt of its own.
@@ -449,7 +536,7 @@ export async function handle(request, env, fetcher = fetch) {
 		return new Response(managePage(env, manage[1]), {
 			headers: {
 				"content-type": "text/html; charset=utf-8",
-				"content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+				"content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://flisk.si https://flisk.sh; style-src 'unsafe-inline' https://flisk.si; font-src https://raw.githubusercontent.com; connect-src 'self' https://analytics.flisk.si; base-uri 'none'; form-action 'none'; img-src https://flisk.si",
 				"referrer-policy": "no-referrer",
 			},
 		});
@@ -461,12 +548,16 @@ export async function handle(request, env, fetcher = fetch) {
 		return ownSpace(request, env, fetcher, headers, url);
 
 	if (request.method === "POST" && url.pathname === "/v1/ci/spaces") return ciPublish(request, env, fetcher, headers, url);
+	// A report about a published page. The form on pages.flisk.si/report posts here; it works without JavaScript.
+	if (request.method === "POST" && url.pathname === "/v1/report")
+		return handleReport(request, env, fetcher, await reportLimited(env, origin, clientIp(request)));
+
 	const head = url.pathname.match(/^\/v1\/spaces\/([^/]+)\/([^/]+)\/head$/);
 	if (request.method === "GET" && head) return spaceHead(env, fetcher, headers, head[1], head[2]);
 	const ciSpace = url.pathname.match(/^\/v1\/ci\/spaces\/([^/]+)$/);
 	if (request.method === "DELETE" && ciSpace) return ciRemove(request, env, fetcher, headers, url, ciSpace[1]);
 
-	const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+	const ip = clientIp(request);
 	if (request.method === "POST" && url.pathname === "/v1/spaces") {
 		const body = await readJson(request);
 		// One CV per GitHub account: a developer CV is only published under a sign-in (PUT /v1/me/space), so nobody can
@@ -501,8 +592,11 @@ export async function handle(request, env, fetcher = fetch) {
 			content = c;
 		}
 		const op = request.method === "PUT" ? "update" : "delete";
-		// The workflow compares this hash with the one on the branch; a wrong key changes nothing.
-		if (!(await dispatch(env, { op, id, hash: await sha256(token), ...content }, fetcher)))
+		// The workflow compares this hash with the one on the branch; a wrong key changes nothing. Asking here too means
+		// the caller hears "no" instead of "done" for a change the workflow will refuse.
+		const hash = await sha256(token);
+		if (await wrongKey(env, fetcher, id, hash)) return json({ error: "unknown space or key" }, 404, headers);
+		if (!(await dispatch(env, { op, id, hash, ...content }, fetcher)))
 			return json({ error: "Could not reach GitHub; try again." }, 502, headers);
 		return json({ id, url: `${env.PAGES_ORIGIN}/@anon/${id}/` }, 202, headers);
 	}
@@ -510,4 +604,6 @@ export async function handle(request, env, fetcher = fetch) {
 	return json({ error: "not found" }, 404, headers);
 }
 
-export default { fetch: (request, env) => handle(request, env) };
+// Every response carries the baseline security headers (see security-headers.js). publish.flisk.si serves only its own API, sign-in and
+// manage page: the pages visitors publish are static files on pages.flisk.si (GitHub Pages) and never pass through this Worker.
+export default { fetch: async (request, env) => withSecurityHeaders(await handle(request, env)) };

@@ -1,8 +1,10 @@
+// gel:no-site-chrome a published CV with no scripts
 // The developer CV: a page built from someone's tool ratings on roadmap.flisk.si and roadmap's own data.json, in
 // roadmap's look. Static HTML and CSS, no scripts. roadmap's one-click publish sends only the ratings and a name, and
 // the anonymous publish (scripts/publish-anon.ts) builds the page here, so nobody publishes markup of their own.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { FONT_LINK } from "./site";
 
 const CSS = readFileSync(join(import.meta.dir, "cv.css"), "utf8");
 
@@ -557,7 +559,7 @@ ${repo ? `<a class="src" href="https://github.com/${e(repo + file)}">${e(repo)}<
 			})()
 		: "";
 	const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${e(pageTitle)}</title><meta name="description" content="${e(desc)}">${preview}<style>${CSS}</style></head><body><div class="wrap">
+<title>${e(pageTitle)}</title><meta name="description" content="${e(desc)}">${preview}${FONT_LINK}<style>${CSS}</style></head><body><div class="wrap">
 <nav class="top"><a class="brand" href="https://roadmap.flisk.si/"><i>&gt;_</i>DevEx CV</a><div class="links"><a href="${e(links.portfolio)}">Portfolio</a><a href="${e(links.radar)}">Radar</a>${links.github ? `<a href="${e(links.github)}">GitHub</a>` : ""}</div></nav>
 ${makeBar}
 <div class="hero"><div>
@@ -568,7 +570,7 @@ ${makeBar}
 <p class="what">${e(top.r.what)}</p>
 <div class="stats"><div><b>${rated}</b><span>tools rated</span></div><div><b>${count(3)}</b><span>expert</span></div><div><b>${count(2)}</b><span>use often</span></div><div><b>${families}/${fams.length}</b><span>families</span></div></div>
 <div class="btns"><a class="btn p" href="${e(links.portfolio)}">Interactive portfolio →</a><a class="btn" href="${e(links.radar)}">My tools on the radar</a>${links.github ? `<a class="btn" href="${e(links.github)}">GitHub</a>` : ""}${links.url ? `<a class="btn" href="#share">Share</a>` : ""}</div>
-<div class="trust"><span><b>Self-reported</b> ratings</span><span><b>Scored</b> by a public checklist</span><span><b>No scripts</b>, no tracking</span></div>
+<div class="trust"><span><b>Self-reported</b> ratings</span><span><b>Scored</b> by a public checklist</span><span><b>No cookies</b>, no ads</span></div>
 </div><div>${spider()}</div></div>
 ${
 	roleCards

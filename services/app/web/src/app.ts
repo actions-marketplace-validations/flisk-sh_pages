@@ -3,15 +3,18 @@
 // the folders the build gathered from their branches.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, join, normalize } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Hono } from "hono";
 import { ASSETS } from "./assets.generated";
+import { LANGS, type Lang, langPath } from "./i18n";
+import { privacyPage, reportPage } from "./legal";
 import {
 	aboutPage,
 	DEMO,
 	handlePage,
 	homePage,
 	notFoundPage,
+	SHOT_FILES,
 	sharePage,
 	spacesJson,
 } from "./pages";
@@ -20,6 +23,7 @@ import {
 	llmsTxt,
 	robotsTxt,
 	securityTxt,
+	sitemapIndexXml,
 	sitemapXml,
 	webManifest,
 } from "./seo";
@@ -107,15 +111,35 @@ export function byHandle(spaces: Space[]): Map<string, Space[]> {
 	return out;
 }
 
+/** The same page in every language, for the sitemap's hreflang alternates. */
+const alt = (rel: string) =>
+	Object.fromEntries(LANGS.map((l) => [l, langPath(l, rel)]));
+
+export const SECURITY_HEADERS: Record<string, string> = {
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "strict-origin-when-cross-origin",
+	"Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+};
+
 export function createApp(options: AppOptions = {}) {
 	const served = options.spaces ?? [];
-	// Shared pages open by their link but are never listed: not on a home page, a handle, spaces.json or the sitemap.
+	// Shared and anonymous pages open by their link but are never listed: not on a home page, a handle, spaces.json,
+	// llms.txt or the sitemaps.
 	const spaces = served.filter((s) => !s.unlisted);
 	const handles = byHandle(spaces);
 	const servedBy = byHandle(served);
 	const lastmod = (options.builtAt ?? new Date()).toISOString().slice(0, 10);
 	const files = loadAssets();
 	const app = new Hono();
+
+	app.use("*", async (c, next) => {
+		await next();
+		for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+			if (!c.res.headers.has(key)) {
+				c.res.headers.set(key, value);
+			}
+		}
+	});
 
 	const baseOf = (c: {
 		req: { url: string; header: (name: string) => string | undefined };
@@ -136,7 +160,31 @@ export function createApp(options: AppOptions = {}) {
 
 	// The site's own pages
 	app.get("/", (c) => c.html(homePage(baseOf(c), spaces)));
+	// Every other language is the same pages under its code: /hi/, /hi/about, /hi/share, /hi/@handle/.
+	// English is the default and is not repeated under /en/.
+	for (const lang of LANGS.filter((l) => l !== "en") as Lang[]) {
+		app.get(`/${lang}`, (c) => c.redirect(`/${lang}/`, 301));
+		app.get(`/${lang}/`, (c) =>
+			c.html(homePage(baseOf(c), spaces, undefined, lang)),
+		);
+		app.get(`/${lang}/about`, (c) => c.html(aboutPage(baseOf(c), lang)));
+		app.get(`/${lang}/share`, (c) =>
+			c.html(
+				sharePage(baseOf(c), shareBundle.integrity, shareBundle.path, lang),
+			),
+		);
+		app.get(`/${lang}/:at{@[a-z0-9-]+}/`, (c) => {
+			const list = handles.get(c.req.param("at").slice(1));
+			return list
+				? c.html(handlePage(baseOf(c), list[0].handle, list, undefined, lang))
+				: c.html(notFoundPage(baseOf(c)), 404);
+		});
+	}
 	app.get("/about", (c) => c.html(aboutPage(baseOf(c))));
+	app.get("/report", (c) =>
+		c.html(reportPage(baseOf(c), c.req.query("space") ?? "")),
+	);
+	app.get("/privacy", (c) => c.html(privacyPage()));
 	app.get("/share", (c) =>
 		c.html(sharePage(baseOf(c), shareBundle.integrity, shareBundle.path)),
 	);
@@ -161,8 +209,70 @@ export function createApp(options: AppOptions = {}) {
 		}),
 	);
 
+	const xml = (body: string) =>
+		new Response(body, {
+			headers: { "content-type": "application/xml; charset=utf-8" },
+		});
+	// /sitemap.xml is an index: the site's own pages, then one sitemap per publisher at /@handle/sitemap.xml.
+	app.get("/sitemap.xml", (c) =>
+		xml(
+			sitemapIndexXml(
+				baseOf(c),
+				[
+					"sitemap-site.xml",
+					...[...handles.keys()]
+						.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+						.map((h) => `@${h}/sitemap.xml`),
+				],
+				lastmod,
+			),
+		),
+	);
+	app.get("/sitemap-site.xml", (c) =>
+		xml(
+			sitemapXml(baseOf(c), [
+				...LANGS.flatMap((l) => [
+					{ path: langPath(l, ""), lastmod, alt: alt("") },
+					{ path: langPath(l, "about"), lastmod, alt: alt("about") },
+				]),
+				...[...handles].flatMap(([h, list]) =>
+					LANGS.map((l) => ({
+						path: langPath(l, `@${h}/`),
+						lastmod: list[0].updated.slice(0, 10),
+						alt: alt(`@${h}/`),
+					})),
+				),
+			]),
+		),
+	);
+	app.get("/:at{@[a-z0-9-]+}/sitemap.xml", (c) => {
+		const h = c.req.param("at").slice(1);
+		const list = handles.get(h);
+		if (!list) return c.html(notFoundPage(baseOf(c)), 404);
+		return xml(
+			sitemapXml(baseOf(c), [
+				...LANGS.map((l) => ({
+					path: langPath(l, `@${h}/`),
+					lastmod: list[0].updated.slice(0, 10),
+					alt: alt(`@${h}/`),
+				})),
+				...list.flatMap((s) => [
+					{ path: spacePath(s), lastmod: s.updated.slice(0, 10) },
+					...subPages(s).map((p) => ({
+						path: spacePath(s) + p,
+						lastmod: s.updated.slice(0, 10),
+					})),
+				]),
+			]),
+		);
+	});
 	// A publisher's spaces, and the spaces themselves
-	app.get("/:at{@[a-z0-9-]+}", (c) => c.redirect(`${c.req.path}/`, 301));
+	app.get("/:at{@[a-z0-9-]+}", (c) => {
+		const handle = c.req.param("at").slice(1);
+		return /^[a-z0-9-]+$/.test(handle)
+			? c.redirect(`/@${handle}/`, 301)
+			: c.html(notFoundPage(baseOf(c)), 404);
+	});
 	app.get("/:at{@[a-z0-9-]+}/", (c) => {
 		const list = handles.get(c.req.param("at").slice(1));
 		return list
@@ -175,17 +285,28 @@ export function createApp(options: AppOptions = {}) {
 		if (!s) return c.html(notFoundPage(baseOf(c)), 404);
 		const prefix = `/${spacePath(s)}`;
 		if (!c.req.path.startsWith(prefix)) return c.redirect(prefix, 301);
-		let rel =
-			decodeURIComponent(c.req.path.slice(prefix.length)) || "index.html";
+		let rel: string;
+		try {
+			rel = decodeURIComponent(c.req.path.slice(prefix.length)) || "index.html";
+		} catch {
+			return c.html(notFoundPage(baseOf(c)), 404);
+		}
 		if (rel.endsWith("/")) rel += "index.html";
-		const file = normalize(join(s.dir, rel));
+		if (rel.includes("\0")) return c.html(notFoundPage(baseOf(c)), 404);
+		const root = resolve(s.dir);
+		const file = resolve(root, rel);
+		const inside = relative(root, file);
+		if (!file.startsWith(root + sep))
+			return c.html(notFoundPage(baseOf(c)), 404);
 		const base = baseOf(c);
 		if (rel === "index.html" && s.kind === "md")
 			return c.html(
 				markdownPage(readFileSync(join(s.dir, "index.md"), "utf8"), base, s),
 			);
 		if (
-			!file.startsWith(s.dir) ||
+			inside === ".." ||
+			inside.startsWith(`..${sep}`) ||
+			isAbsolute(inside) ||
 			!existsSync(file) ||
 			!statSync(file).isFile()
 		)
@@ -200,30 +321,6 @@ export function createApp(options: AppOptions = {}) {
 
 	// For search, link previews and AI answers
 	app.get("/robots.txt", (c) => c.text(robotsTxt(baseOf(c))));
-	app.get("/sitemap.xml", (c) =>
-		c.body(
-			sitemapXml(baseOf(c), [
-				{ path: "", lastmod },
-				{ path: "about", lastmod },
-				...[...handles].map(([h, list]) => ({
-					path: `@${h}/`,
-					lastmod: list[0].updated.slice(0, 10),
-				})),
-				...spaces.map((s) => ({
-					path: spacePath(s),
-					lastmod: s.updated.slice(0, 10),
-				})),
-				...spaces.flatMap((s) =>
-					subPages(s).map((p) => ({
-						path: spacePath(s) + p,
-						lastmod: s.updated.slice(0, 10),
-					})),
-				),
-			]),
-			200,
-			{ "content-type": "application/xml; charset=utf-8" },
-		),
-	);
 	app.get("/llms.txt", (c) =>
 		c.text(
 			llmsTxt(baseOf(c), [
@@ -259,8 +356,8 @@ export function createApp(options: AppOptions = {}) {
 			}),
 		);
 
-	// The demo video, its poster and captions, from static/
-	for (const name of Object.values(DEMO))
+	// The demo video, its poster and captions, and the screenshots of real spaces on the home page, from static/
+	for (const name of [...Object.values(DEMO), ...SHOT_FILES])
 		app.get(`/${name}`, (c) => {
 			const file = join(STATIC, name);
 			if (!existsSync(file)) return c.html(notFoundPage(baseOf(c)), 404);
@@ -272,6 +369,11 @@ export function createApp(options: AppOptions = {}) {
 			});
 		});
 
-	app.notFound((c) => c.html(notFoundPage(baseOf(c)), 404));
+	// API callers get a short JSON error (as on the jobs board); browsers keep the HTML 404 page.
+	app.notFound((c) => {
+		if (c.req.path.startsWith("/api/"))
+			return c.json({ error: "not found", hint: "No such API route." }, 404);
+		return c.html(notFoundPage(baseOf(c)), 404);
+	});
 	return app;
 }

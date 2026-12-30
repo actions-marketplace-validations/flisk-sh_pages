@@ -9,8 +9,10 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { blockOf, loadBlocked } from "../src/blocked";
 import { checkSpace, formatReport, validId } from "../src/check.mjs";
 import { SITE } from "../src/site";
+import { tool } from "./tools";
 
 const MARK = "<!-- pages-publish -->";
 const env = (name: string) => {
@@ -19,7 +21,7 @@ const env = (name: string) => {
 	return v;
 };
 // Every git command runs from the top of the checkout: git archive in a subfolder would read only that subfolder.
-const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+const top = execFileSync(tool("git"), ["rev-parse", "--show-toplevel"], {
 	encoding: "utf8",
 }).trim();
 const run = (cmd: string, args: string[], extra: Record<string, string> = {}) =>
@@ -29,8 +31,19 @@ const run = (cmd: string, args: string[], extra: Record<string, string> = {}) =>
 		maxBuffer: 1 << 28,
 		env: { ...process.env, ...extra },
 	}).trim();
-const gh = (...args: string[]) => run("gh", args);
-const git = (...args: string[]) => run("git", args);
+const gh = (...args: string[]) => run(tool("gh"), args);
+const git = (...args: string[]) => run(tool("git"), args);
+
+/**
+ * Git options that let one command sign in to github.com with GH_TOKEN, through the GitHub CLI. The checkout keeps no
+ * token (persist-credentials: false), so the push has to bring its own; nothing is written to the git config.
+ */
+export const signIn = () => [
+	"-c",
+	"credential.helper=",
+	"-c",
+	`credential.helper=!${tool("gh")} auth git-credential`,
+];
 
 export interface Target {
 	handle: string;
@@ -142,6 +155,14 @@ async function main() {
 		return;
 	}
 	const { handle, slug } = target;
+	const block = blockOf(loadBlocked(), handle, slug);
+	if (block) {
+		comment(
+			pr,
+			`✗ Not published.\n\n\`@${handle}${block.target.includes("/") ? `/${slug}` : ""}\` was blocked on ${block.date}: ${block.note}\n\nIf you think this is wrong, open an issue with the Appeal template.`,
+		);
+		return;
+	}
 	const label = process.env.EVENT_LABEL ?? "";
 	const sender = process.env.SENDER ?? "";
 	const approvedBy = label === "publish" && isMaintainer(sender) ? sender : "";
@@ -168,7 +189,7 @@ async function main() {
 				"the pull request moved while it was read; it runs again on the new commit",
 			);
 		const dir = join(work, "spaces", handle, slug);
-		run("sh", [
+		run(tool("sh"), [
 			"-c",
 			`git archive --format=tar "$0" "$1" | tar -x -C "$2"`,
 			"refs/pages/pr",
@@ -205,10 +226,10 @@ async function main() {
 			parent = git("rev-parse", "refs/pages/space");
 		} catch {}
 		const index = join(work, "index");
-		run("git", ["--work-tree", dir, "add", "-A", dir], {
+		run(tool("git"), ["--work-tree", dir, "add", "-A", dir], {
 			GIT_INDEX_FILE: index,
 		});
-		const tree = run("git", ["write-tree"], { GIT_INDEX_FILE: index });
+		const tree = run(tool("git"), ["write-tree"], { GIT_INDEX_FILE: index });
 		const url = `${SITE.url}@${handle}/${slug}/`;
 		if (parent && git("rev-parse", `${parent}^{tree}`) === tree) {
 			comment(
@@ -225,7 +246,7 @@ async function main() {
 			...(approvedBy ? ["", `Pages-Approved-By: ${approvedBy}`] : []),
 		].join("\n");
 		const commit = run(
-			"git",
+			tool("git"),
 			["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", message],
 			{
 				GIT_AUTHOR_NAME: info.author,
@@ -235,7 +256,7 @@ async function main() {
 					"41898282+github-actions[bot]@users.noreply.github.com",
 			},
 		);
-		git("push", "origin", `${commit}:refs/heads/${branch}`);
+		git(...signIn(), "push", "origin", `${commit}:refs/heads/${branch}`);
 		const versions = git("rev-list", "--count", commit) || "1";
 		// A push made with the workflow's token starts no other workflow. publish.yml deploys in its next job when
 		// told so (DEPLOY_HERE); otherwise the deploy is started by name.

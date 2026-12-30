@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -29,6 +30,7 @@ import {
 	waitLive,
 	waitVersion,
 } from "../../../../bin/lib.mjs";
+import { bar, type Space } from "../src/spaces";
 
 const CLI = join(import.meta.dir, "..", "..", "..", "..", "bin", "pages.mjs");
 const tmp = () => mkdtempSync(join(tmpdir(), "pages-cli-test-"));
@@ -222,6 +224,16 @@ describe("pages publish, end to end", () => {
 					body: await req.text(),
 				});
 				const id = "abcdefghjk";
+				if (path === `/@anon/${id}/`) {
+					const versions = 1 + seen.filter((r) => r.method === "PUT").length;
+					return new Response(
+						bar("https://pages.test", {
+							handle: "anon",
+							slug: id,
+							versions,
+						} as unknown as Space),
+					);
+				}
 				return Response.json(
 					{
 						id,
@@ -246,6 +258,7 @@ describe("pages publish, end to end", () => {
 				HOME: config,
 				XDG_CONFIG_HOME: config,
 				PAGES_PUBLISH_URL: server.url.href,
+				PAGES_URL: server.url.href,
 			},
 			stdout: "pipe",
 			stderr: "pipe",
@@ -289,12 +302,61 @@ describe("pages publish, end to end", () => {
 		).toEqual({});
 	});
 
+	// The old link already answers during an update, so only a higher version count means the new one is there.
+	it("--wait on an update waits for the new version, not just for the link", async () => {
+		const file = write(tmp(), "again.md", "# Again\n\nHello.");
+		await cli("publish", file);
+		const r = await cli("publish", file, "--wait");
+		expect(r.out).toContain("Waiting for the new version to be live");
+		expect(r.out).toContain("Live now");
+		expect(seen.at(-1)).toMatchObject({
+			method: "GET",
+			path: "/@anon/abcdefghjk/",
+		});
+		// The other tests share this key store: leave it as it was.
+		await cli("remove", file);
+	});
+
 	it("says HTML needs the GitHub CLI, and sends nothing", async () => {
 		const before = seen.length;
 		const r = await cli("publish", write(tmp(), "page.html", PAGE));
 		expect(r.code).toBe(1);
 		expect(r.out).toContain("gh auth login");
 		expect(seen.length).toBe(before);
+	});
+
+	it("removes an anonymous space after its source file has moved", async () => {
+		const dir = tmp();
+		const file = write(dir, "notes.md", "# Notes\n\nHello.");
+		expect((await cli("publish", file)).code).toBe(0);
+		renameSync(file, join(dir, "moved.md"));
+
+		const gone = await cli("remove", file);
+		expect(gone.code).toBe(0);
+		expect(seen.at(-1)).toMatchObject({
+			method: "DELETE",
+			path: "/v1/spaces/abcdefghjk",
+			auth: "Bearer tok",
+		});
+		expect(
+			JSON.parse(readFileSync(join(config, "pages", "anon.json"), "utf8")),
+		).toEqual({});
+	});
+
+	it("a dry run with --anon does not claim you are signed out", () => {
+		const p = Bun.spawnSync(
+			[
+				process.execPath,
+				CLI,
+				"publish",
+				write(tmp(), "note.md", "# Note\n"),
+				"--anon",
+				"--dry-run",
+			],
+			{ env: { PATH: "/nonexistent", PAGES_LOGIN: "Sam", HOME: tmp() } },
+		);
+		expect(p.stdout.toString()).toContain("A publish would send this Markdown");
+		expect(p.stdout.toString()).not.toContain("Not signed in");
 	});
 
 	it("a dry run of a single HTML file names the space after the file", () => {

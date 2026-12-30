@@ -1,6 +1,23 @@
 import { describe, expect, it } from "bun:test";
-import { targetOf } from "../scripts/publish-pr";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { signIn, targetOf } from "../scripts/publish-pr";
 import { spaceIn } from "../scripts/remove-issue";
+import { tool } from "../scripts/tools";
+
+describe("the push of a published space", () => {
+	// #359 took the token out of the checkout, and every publish by pull request failed from then on (#396).
+	it("signs in with GH_TOKEN when the checkout holds no token", () => {
+		const out = execFileSync(tool("git"), [...signIn(), "credential", "fill"], {
+			encoding: "utf8",
+			input: "protocol=https\nhost=github.com\n\n",
+			env: { ...process.env, GH_TOKEN: "made-up", GIT_TERMINAL_PROMPT: "0" },
+		});
+		expect(out).toContain("password=made-up");
+	});
+});
 
 describe("which pull requests are a publish", () => {
 	it("one space folder is a publish of that space", () => {
@@ -153,5 +170,52 @@ describe("anonymous publishes", () => {
 		expect(invalid({ op: "save", owner: "odykyi", cv: { me: "<x>" } })).toBe(
 			"bad ratings",
 		);
+	});
+});
+
+describe("the anonymous publish script", () => {
+	const script = join(import.meta.dir, "../scripts/publish-anon.ts");
+	const send = (origin: boolean, op: string) => {
+		const dir = mkdtempSync(join(tmpdir(), "anon-test-"));
+		try {
+			const git = (...args: string[]) =>
+				execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+			git("init", "-q", "--bare", "origin.git");
+			git("init", "-q");
+			git("remote", "add", "origin", join(dir, origin ? "origin.git" : "gone"));
+			const event = join(dir, "event.json");
+			const client_payload = { op, id: "abc123defg", hash: "a".repeat(64) };
+			writeFileSync(
+				event,
+				JSON.stringify({
+					client_payload: { ...client_payload, markdown: "# x" },
+				}),
+			);
+			return spawnSync(process.execPath, [script], {
+				cwd: dir,
+				encoding: "utf8",
+				env: { ...process.env, GITHUB_EVENT_PATH: event, DEPLOY_HERE: "1" },
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+
+	it("takes a second delete of the same space as done", () => {
+		const res = send(true, "delete");
+		expect(res.stdout).toContain("@anon/abc123defg is already gone");
+		expect(res.status).toBe(0);
+	});
+
+	it("still refuses to update a space that is not there", () => {
+		const res = send(true, "update");
+		expect(res.stderr).toContain("refused: no space");
+		expect(res.status).not.toBe(0);
+	});
+
+	it("does not call a space gone when origin cannot be asked", () => {
+		const res = send(false, "delete");
+		expect(res.stdout).not.toContain("already gone");
+		expect(res.status).not.toBe(0);
 	});
 });

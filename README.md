@@ -39,6 +39,11 @@ The npm package is released by `.github/workflows/release-cli.yml` when a `cli-v
 Or by hand in the browser: [add a file](https://github.com/flisk-sh/pages/new/main?filename=spaces/YOUR-LOGIN/my-page/index.md)
 at `spaces/<your login>/<name>/index.md` and propose the change. GitHub makes the fork and the pull request for you.
 
+## What belongs here
+
+Things you made: a report, a demo, an explainer, notes about your own project. Pages is not for advertising: a page made
+mainly to sell a product, or to place links to another site, is not published, or is taken down.
+
 ## Private: files that are never hosted
 
 Anything that must really be private should not be published. `--send` writes one self-decrypting file per person.
@@ -121,7 +126,9 @@ its own tagged checkout, so the version you pin is the version that runs.
 
 ## Pages plugin and Pages MCP (Claude directory)
 
-For people who just want a link: the Pages plugin (`plugins/put-my-page-online`, listed in the Claude directory as Put My Page Online) and the Pages MCP, a remote, read-only MCP server at `https://pages.flisk.si/mcp` (`workers/pages-mcp`, no key, nothing stored). `check_page` runs the same rules as the publish on a pasted page and says what to fix in plain words; `how_to_put_page_online` gives the steps and the one command. Publishing itself stays `npx -y @flisk-sh/pages publish page.html --wait`, because it needs your own GitHub login. Limits: 30 calls per IP per minute and 300 per hour (`src/limits.js`, Cache API counters like the demo worker), 256 KB per request.
+<a href="https://mcps.flisk.si/#pages"><img width="380" height="200" src="https://mcps.flisk.si/card/pages.svg" alt="Put My Page Online MCP server"></a>
+
+For people who just want a link: the Pages plugin (`plugins/put-my-page-online`, listed in the Claude directory as Put My Page Online) and the Pages MCP, a remote MCP server at `https://pages.flisk.si/mcp` (`workers/pages-mcp`, no key, nothing stored). check_page runs the same rules as the publish on a pasted page and says what to fix in plain words; how_to_put_page_online gives the steps and the one command for an HTML page, which needs your own GitHub login (`npx -y @flisk-sh/pages publish page.html --wait`). A Markdown page can go out from the chat without an account: publish_page returns the public link `/@anon/<id>/` and a key, update_page publishes a new version with that key, remove_page takes it down. They call the publish service (`services/app/publish`) through a service binding, so the per-address publish limits count the person and not the MCP, and each page is marked `Source: mcp` on its branch. Limits: 30 calls per IP per minute and 300 per hour, and 10 publishes, updates or removals per IP per hour (`src/limits.js`, Cache API counters like the demo worker), 256 KB per request, 40 KB per page.
 
 ## How it works
 
@@ -134,7 +141,7 @@ your folder ──PR from your fork──▶ publish.yml ──check──▶ br
 | --- | --- |
 | The rules: hosts, password fields, forms, frames, wallets, sizes | `services/app/web/src/check.mjs` (no dependencies) |
 | The policy and the bar every page gets; Markdown rendering | `services/app/web/src/spaces.ts` |
-| Home, a publisher's page, about, 404, `spaces.json`, sitemap, `llms.txt` | `services/app/web/src/pages.ts`, `src/app.ts`, `src/seo.ts` |
+| Home, a publisher's page, about, 404, `spaces.json`, sitemap, the llms file | `services/app/web/src/pages.ts`, `src/app.ts`, `src/seo.ts` |
 | Branches → `_site/` | `services/app/web/scripts/build.ts` |
 | Pull request → branch, issue → removal | `scripts/publish-pr.ts`, `scripts/remove-issue.ts`, `.github/workflows/` |
 | Publish from GitHub Actions (OIDC, no key): `POST publish.flisk.si/v1/ci/spaces` → `publish-anon.yml` | `services/app/publish/src/worker.js`, `scripts/publish-anon.ts` |
@@ -144,16 +151,20 @@ your folder ──PR from your fork──▶ publish.yml ──check──▶ br
 
 - **The same name again is a new version**: another commit on `space/<login>/<name>`, whose history is the version list.
 - **Remove**: open an issue titled `Remove @<login>/<name>` (or `node bin/pages.mjs remove <name>`). It goes at once
-  when you published it. Maintainers remove reported spaces with the `remove` label.
-- **Report**: every page has a Report link in its corner bar.
+  when you published it. Reported spaces are blocked (below), not deleted.
+- **Report**: every page has a report link in its corner bar, going to [pages.flisk.si/report](https://pages.flisk.si/report): no account, no JavaScript. A person reads each report and decides; a report alone removes nothing. To block, a maintainer runs `bun scripts/block.ts block <login>/<name> --reason … --note …` in `services/app/web` and opens a pull request: the reason and date are recorded in `src/blocked.json`, and the address shows a neutral page. See [docs/adr/0001](docs/adr/0001-report-and-block-published-pages.md) and [/privacy](https://pages.flisk.si/privacy).
 - **Maintainers** can publish a space the check refused by adding the `publish` label to its pull request. The commit
   records `Pages-Approved-By:`.
 
 ## Develop
 
+Automated tests are written using Bun's built-in test runner (`bun:test`).
+
 ```bash
 bun install --cwd services/app/web
-bun run test                 # the whole suite from the repo root: web app, publish worker, MCP worker, CLI (bin/)
+bun run test                 # the whole suite from the repo root: root tests, web app, publish worker, MCP worker, CLI (bin/)
+bun run test:watch           # run tests in watch mode
+bun test ./tests             # only the root test suite (GitHub Action, benchmarks, repository integrity, CLI library)
 cd services/app/web
 bun test                     # only the web app: the check, the pages, the SEO files, the workflow scripts, the eval fixtures
 git fetch origin '+refs/heads/space/*:refs/remotes/origin/space/*'
@@ -161,4 +172,4 @@ bun run build                # _site/, as deployed
 bun run dev                  # preview on :4000 with the spaces the last build gathered
 ```
 
-`flisk up` runs the same preview under [Flisk](https://github.com/flisk-sh/flisk). Launch plan: [LAUNCH.md](LAUNCH.md).
+`flisk up` runs the same preview under [Flisk](https://github.com/flisk-sh/flisk-cli). Launch plan: [LAUNCH.md](LAUNCH.md).

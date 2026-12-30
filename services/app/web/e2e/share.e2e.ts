@@ -207,14 +207,13 @@ describe("the gallery", () => {
 		await p.close();
 	});
 
-	it("previews show the page without its bar", async () => {
+	it("shows the page's title on its card's cover, with no live preview", async () => {
 		const p = await visit("/@sam/");
-		const frame = p.frames().find((f) => f.url().endsWith("/@sam/report/"));
-		expect(frame).toBeDefined();
-		await frame?.waitForLoadState();
-		expect(
-			await frame?.evaluate(() => !!document.querySelector("[data-pages-bar]")),
-		).toBe(false);
+		const card = p.locator('a.card[href="/@sam/report/"]');
+		expect(await card.locator(".cover i").textContent()).toBe(
+			await card.locator(".meta b").textContent(),
+		);
+		expect(p.frames()).toHaveLength(1);
 		await p.close();
 	});
 });

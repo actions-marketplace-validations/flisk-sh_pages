@@ -27,7 +27,7 @@
 // PAGES_DRY_RUN=1, EVAL_PAGES_DRY_RUN=1) checks and prints what it would do, and sends nothing; with PAGES_LOGIN set
 // it does not ask GitHub who you are either.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -61,7 +61,7 @@ const run = (cmd, args, opts = {}) =>
 	execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts }).trim();
 const gh = (...args) => run("gh", args);
 const die = (msg, code = 1) => {
-	console.error(msg);
+	console.error(String(msg).split("\r").join("").split("\u001b").join(""));
 	process.exit(code);
 };
 const DRY =
@@ -243,10 +243,12 @@ async function publishAnonymously(path, src, slugArg, wait) {
 		console.log(
 			saved
 				? `\nDry run, nothing sent. A publish would add a version to ${saved.url}`
-				: `\nDry run, nothing sent. Not signed in to GitHub, so a publish would send this Markdown to ${API}\nand the space would go live at ${SITE}@anon/<id>/`,
+				: `\nDry run, nothing sent. ${has("--anon") ? "A" : "Not signed in to GitHub, so a"} publish would send this Markdown to ${API}\nand the space would go live at ${SITE}@anon/<id>/`,
 		);
 		return;
 	}
+	// An update's link already answers with the old version, so waiting means waiting for the version count to grow.
+	const before = saved && wait ? await versionsOf(SITE, "anon", saved.id) : 0;
 	let space;
 	try {
 		space = await publishAnon(API, src.markdown, saved);
@@ -259,8 +261,14 @@ async function publishAnonymously(path, src, slugArg, wait) {
 			? `\n✓ Published a new version of ${space.url}`
 			: `\n✓ Published anonymously (not signed in to GitHub): ${space.url}\nManage or take it down: ${space.manage}\nIts key is kept in ${storePath()}; publish the same path again to add a version.`,
 	);
-	if (wait) await live(space.url);
-	else console.log("It is live in a minute or two; --wait waits until it is.");
+	if (!wait) return console.log("It is live in a minute or two; --wait waits until it is.");
+	if (!saved) return live(space.url);
+	console.log("\nWaiting for the new version to be live…");
+	console.log(
+		(await waitVersion(SITE, "anon", saved.id, before))
+			? `✓ Live now: ${space.url}`
+			: `Not live after five minutes; ${space.url} shows the new version when it is.`,
+	);
 }
 
 /** Waits for the link itself to answer, since the deploy follows the publish by a minute or so. */
@@ -304,7 +312,7 @@ async function remove(arg, oidc) {
 			die(`✗ ${e.message}`);
 		}
 	}
-	const saved = existsSync(arg) ? savedSpace(arg) : undefined;
+	const saved = savedSpace(arg);
 	if (saved) {
 		if (DRY) return console.log(`Dry run, nothing sent. Would take down ${saved.url}`);
 		try {

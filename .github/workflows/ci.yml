@@ -1,12 +1,13 @@
 # Typecheck, lint and tests on every push and pull request, then the static site built with no spaces and asked
-# for its pages and SEO files. Publish pull requests (spaces/** only) are handled by publish.yml instead.
+# for its pages and SEO files. Publish pull requests (spaces/** only) are handled by publish.yml instead: here they
+# skip Web and Browser E2E. The branch ruleset on main requires the last job, "CI passed", so the workflow has no
+# paths filter: a required check that never reports leaves a pull request waiting forever.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
-    paths-ignore: ["spaces/**"]
 
 permissions:
   contents: read
@@ -16,8 +17,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.diff.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2 # a pull request's merge commit and both its parents
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        # HEAD^1 is the base branch in the merge commit. A git error counts as needed.
+        run: |
+          if [ "$EVENT" = pull_request ] && git diff --quiet HEAD^1 HEAD -- . ':(exclude)spaces'; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   web:
     name: Web
+    needs: changes
+    if: needs.changes.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -30,10 +55,10 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
+      - run: bun install --ignore-scripts --frozen-lockfile
       - run: bun run typecheck
       - run: bun run lint
-      - name: All tests (web, publish worker, MCP worker, CLI)
+      - name: All tests (root, web, publish worker, MCP worker, CLI)
         run: bun run test
         working-directory: .
       - name: The CLI as npm packs it runs on node alone
@@ -52,13 +77,16 @@ jobs:
         run: |
           test -s _site/index.html && grep -q 'application/ld+json' _site/index.html
           grep -q Sitemap _site/robots.txt
-          grep -q '<urlset' _site/sitemap.xml
+          grep -q '<sitemapindex' _site/sitemap.xml
+          grep -q '<urlset' _site/sitemap-site.xml
           test -s _site/og.png && test -s _site/404.html
           test "$(cat _site/CNAME)" = pages.flisk.si
 
   browser:
     # Shared and public pages in a real Chromium: good links, bad links and the ones in between (e2e/share.e2e.ts).
     name: Browser E2E
+    needs: changes
+    if: needs.changes.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -71,6 +99,27 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
-      - run: bunx playwright install --with-deps chromium
+      - run: bun install --ignore-scripts --frozen-lockfile
+      - run: bunx playwright@1.66.1 install --with-deps chromium
       - run: bun test ./e2e/share.e2e.ts
+
+  passed:
+    # The one check the ruleset requires. It must run even after a failure: GitHub counts a skipped job as passed.
+    name: CI passed
+    needs: [changes, web, browser]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Web and Browser E2E passed, or a publish needed neither
+        env:
+          NEEDED: ${{ needs.changes.outputs.needed }}
+          RESULTS: ${{ needs.changes.result }} ${{ needs.web.result }} ${{ needs.browser.result }}
+        run: |
+          case "$NEEDED $RESULTS" in
+            "true success success success" | "false success skipped skipped") ;;
+            *)
+              echo "needed=$NEEDED results=$RESULTS"
+              exit 1
+              ;;
+          esac

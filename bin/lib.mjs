@@ -99,6 +99,9 @@ export function saveSpace(path, space, file = storePath()) {
 	chmodSync(file, 0o600);
 }
 
+/** A value from the network as one plain line: control characters (line breaks, escapes) removed, so it is safe to print. */
+export const plain = (v) => String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+
 function readStore(file) {
 	try {
 		return JSON.parse(readFileSync(file, "utf8")) ?? {};
@@ -121,8 +124,10 @@ export async function publishAnon(api, markdown, saved, fetcher = fetch) {
 		body: JSON.stringify(saved ? { markdown } : { markdown, source: "cli" }),
 	});
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body.error || `publish.flisk.si answered ${res.status}`);
-	return saved ? { ...saved, url: body.url ?? saved.url } : { id: body.id, url: body.url, token: body.token, manage: body.manage };
+	if (!res.ok) throw new Error(plain(body.error) || `publish.flisk.si answered ${res.status}`);
+	return saved
+		? { ...saved, url: plain(body.url) || saved.url }
+		: { id: body.id, url: plain(body.url), token: body.token, manage: plain(body.manage) };
 }
 
 export async function removeAnon(api, saved, fetcher = fetch) {
@@ -132,13 +137,13 @@ export async function removeAnon(api, saved, fetcher = fetch) {
 	});
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
-		throw new Error(body.error || `publish.flisk.si answered ${res.status}`);
+		throw new Error(plain(body.error) || `publish.flisk.si answered ${res.status}`);
 	}
 }
 
 /** The files of a staged space as [{path, base64}], what POST /v1/ci/spaces takes. */
 export function readFolder(dir, at = dir, out = []) {
-	for (const name of readdirSync(at).sort()) {
+	for (const name of readdirSync(at).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
 		const path = join(at, name);
 		if (statSync(path).isDirectory()) readFolder(dir, path, out);
 		else out.push({ path: path.slice(dir.length + 1).split("\\").join("/"), base64: readFileSync(path).toString("base64") });
@@ -170,13 +175,22 @@ export async function publishFromActions(api, slug, dir, env = process.env, fetc
 		body: JSON.stringify({ slug, files: readFolder(dir) }),
 	});
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body.error || `publish.flisk.si answered ${res.status}`);
-	return { url: body.url, runs: body.runs };
+	if (!res.ok) throw new Error(plain(body.error) || `publish.flisk.si answered ${res.status}`);
+	return { url: plain(body.url), runs: plain(body.runs) };
 }
 
-/** How many versions the space has on the live site (0 when it is not there yet), from spaces.json. */
+/**
+ * How many versions the space has on the live site (0 when it is not there yet), from spaces.json. An anonymous space
+ * is not in that list, so its number is read from the bar on the page itself.
+ */
 export async function versionsOf(site, handle, slug, fetcher = fetch) {
 	try {
+		if (handle === "anon") {
+			const page = await fetcher(`${site}@anon/${slug}/?t=${Date.now()}`, { cache: "no-store" });
+			// The bar is the last thing on the page, so the last match is ours and not something the page wrote.
+			const found = page.ok ? [...(await page.text()).matchAll(/data-tip="Version (\d+)\. /g)].at(-1) : undefined;
+			return found ? Number(found[1]) : 0;
+		}
 		const res = await fetcher(`${site}spaces.json?t=${Date.now()}`, { cache: "no-store" });
 		const list = res.ok ? await res.json() : [];
 		return list.find((s) => s.handle === handle && s.slug === slug)?.versions ?? 0;
@@ -219,16 +233,19 @@ export async function removeFromActions(api, slug, env = process.env, fetcher = 
 	const token = await oidcToken(api, env, fetcher);
 	const res = await fetcher(`${api}/v1/ci/spaces/${slug}`, { method: "DELETE", headers: { authorization: `Bearer ${token}` } });
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body.error || `publish.flisk.si answered ${res.status}`);
-	return { url: body.url };
+	if (!res.ok) throw new Error(plain(body.error) || `publish.flisk.si answered ${res.status}`);
+	return { url: plain(body.url) };
 }
 
 /** Polls a link until it answers 200, for up to `seconds`. True when it did. */
 export async function waitLive(url, { seconds = 180, every = 5, fetcher = fetch } = {}) {
+	// Only web links are polled, never another scheme (file:, data:) a response could name.
+	const target = new URL(url);
+	if (target.protocol !== "https:" && target.protocol !== "http:") throw new Error(`Not a web link: ${plain(url)}`);
 	const until = Date.now() + seconds * 1000;
 	for (;;) {
 		try {
-			const res = await fetcher(url, { method: "GET", cache: "no-store" });
+			const res = await fetcher(target.href, { method: "GET", cache: "no-store" });
 			if (res.status === 200) return true;
 		} catch {}
 		if (Date.now() + every * 1000 > until) return false;

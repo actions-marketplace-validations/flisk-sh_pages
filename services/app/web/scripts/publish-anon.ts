@@ -28,6 +28,7 @@ import {
 	parseMe,
 	type RoadmapData,
 } from "../src/cv";
+import { tool } from "./tools";
 
 const ROADMAP = "https://roadmap.flisk.si";
 
@@ -113,11 +114,11 @@ export function hashIn(message: string): string {
 	return message.match(/^Pages-Edit-Hash: ([a-f0-9]{64})$/m)?.[1] ?? "";
 }
 
-const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+const top = execFileSync(tool("git"), ["rev-parse", "--show-toplevel"], {
 	encoding: "utf8",
 }).trim();
 const run = (args: string[], env: Record<string, string> = {}) =>
-	execFileSync("git", args, {
+	execFileSync(tool("git"), args, {
 		cwd: top,
 		encoding: "utf8",
 		env: { ...process.env, ...env },
@@ -170,8 +171,9 @@ async function main() {
 			? `${p.owner}/cv`
 			: `anon/${p.id}`;
 	const branch = `space/${handle}`;
+	// ls-remote fails when origin cannot be asked, so an empty answer really means there is no such space.
 	let parent = "";
-	try {
+	if (run(["ls-remote", "origin", `refs/heads/${branch}`])) {
 		run([
 			"fetch",
 			"--no-tags",
@@ -179,10 +181,15 @@ async function main() {
 			`+refs/heads/${branch}:refs/pages/anon`,
 		]);
 		parent = run(["rev-parse", "refs/pages/anon"]);
-	} catch {}
+	}
 
 	if (p.op === "publish" && parent)
 		throw new Error(`refused: ${branch} already exists`);
+	// A delete sent twice (the button pressed again before the page is gone) has nothing left to do.
+	if (p.op === "delete" && !parent) {
+		console.log(`@${handle} is already gone`);
+		return;
+	}
 	if (!signedIn && p.op !== "publish") {
 		if (!parent) throw new Error(`refused: no space ${p.id}`);
 		if (hashIn(run(["log", "-1", "--format=%B", parent])) !== p.hash)
@@ -238,7 +245,7 @@ async function main() {
 	// workflow deploys right after this (DEPLOY_HERE).
 	if (process.env.DEPLOY_HERE) return;
 	execFileSync(
-		"gh",
+		tool("gh"),
 		[
 			"workflow",
 			"run",

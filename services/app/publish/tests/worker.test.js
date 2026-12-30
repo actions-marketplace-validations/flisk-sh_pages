@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ROBOTS, checkMarkdown, handle, MAX_MARKDOWN_BYTES, newId, newToken, readSession, safeReturn, sha256, signSession } from "../src/worker.js";
+import { ROBOTS, checkMarkdown, clientIp, handle, MAX_MARKDOWN_BYTES, newId, newToken, readSession, safeReturn, sha256, signSession } from "../src/worker.js";
 
 const env = {
 	PAGES_REPO: "flisk-sh/pages",
@@ -71,6 +71,67 @@ describe("publishing", () => {
 		const res = await handle(req("OPTIONS", "/v1/spaces"), env);
 		expect(res.status).toBe(204);
 		expect(res.headers.get("access-control-allow-methods")).toContain("DELETE");
+	});
+});
+
+describe("quoted code", () => {
+	it.each([
+		["a fenced block", "```html\n<script src=app.js></script>\n```"],
+		["an unclosed fence", "~~~\n<iframe src=x>"],
+		["inline code", "Put a `<form>` around it, then ``<input type=\"password\">``."],
+	])("lets %s name a tag", (_, markdown) => {
+		expect(checkMarkdown(markdown)).toBe("");
+	});
+
+	it.each([
+		["after a fence has closed", "```\nx\n```\n<script>x</script>"],
+		["between two stray backticks in other paragraphs", "a ` b\n\n<script>x</script>\n\nc ` d"],
+	])("still refuses a tag %s", (_, markdown) => {
+		expect(checkMarkdown(markdown)).not.toBe("");
+	});
+});
+
+describe("hostile input", () => {
+	// A backtracking pattern took a minute on the first of these.
+	it.each([
+		["a long unpaired run of backticks", `a${"`".repeat(20_000)}${"x".repeat(19_999)}`],
+		["only backticks", `a${"`".repeat(39_999)}`],
+		["many openers", "```a\n".repeat(8_000)],
+	])("checks %s at once", (_, markdown) => {
+		const start = performance.now();
+		checkMarkdown(markdown);
+		expect(performance.now() - start).toBeLessThan(200);
+	});
+});
+
+describe("changing an anonymous space", () => {
+	const id = "abcdefghjk";
+	const token = "a".repeat(48);
+	/** GitHub with the space's branch holding `held` as its key hash, or no branch. */
+	const withBranch = (held) => {
+		const gh = github();
+		const fetcher = async (url, init) => {
+			if (init.method === "POST") return gh.fetcher(url, init);
+			if (!held) return new Response("{}", { status: 422 });
+			return Response.json({ commit: { message: `Publish @anon/${id}\n\nPages-Edit-Hash: ${held}` } });
+		};
+		return { sent: gh.sent, fetcher };
+	};
+	const del = (gh) => handle(req("DELETE", `/v1/spaces/${id}`, undefined, { authorization: `Bearer ${token}` }), env, gh.fetcher);
+
+	it("refuses a wrong key instead of answering that it is done", async () => {
+		const gh = withBranch("0".repeat(64));
+		expect((await del(gh)).status).toBe(404);
+		expect(gh.sent).toHaveLength(0);
+	});
+
+	it.each([
+		["the right key", async () => sha256(token)],
+		["a space not committed yet", async () => ""],
+	])("dispatches for %s", async (_, held) => {
+		const gh = withBranch(await held());
+		expect((await del(gh)).status).toBe(202);
+		expect(gh.sent).toHaveLength(1);
 	});
 });
 
@@ -249,5 +310,35 @@ describe("crawlers", () => {
 		expect(res.status).toBe(200);
 		expect(await res.text()).toBe(ROBOTS);
 		expect(ROBOTS).toContain("Disallow: /\n");
+	});
+});
+
+describe("who is asking", () => {
+	const asked = (headers) => clientIp(new Request("https://publish.test/v1/spaces", { headers }));
+	it("takes the address Cloudflare saw, whatever else the caller sends", () => {
+		expect(asked({ "cf-connecting-ip": "1.2.3.4" })).toBe("1.2.3.4");
+		expect(asked({ "cf-connecting-ip": "1.2.3.4", "x-pages-client-ip": "9.9.9.9" })).toBe("1.2.3.4");
+	});
+	it("takes the address a Worker names when the call is internal and has none", () => {
+		expect(asked({ "x-pages-client-ip": "9.9.9.9" })).toBe("9.9.9.9");
+		expect(asked({ "x-pages-client-ip": "x".repeat(200) })).toHaveLength(64);
+	});
+	it("is unknown with neither", () => expect(asked({})).toBe("unknown"));
+
+	it("counts each person behind the MCP on their own, not all of them as one caller", async () => {
+		const store = new Map();
+		const saved = globalThis.caches;
+		globalThis.caches = {
+			default: { async match(r) { const v = store.get(r.url); return v === undefined ? undefined : new Response(v); }, async put(r, res) { store.set(r.url, await res.text()); } },
+		};
+		try {
+			const e = { ...env, MAX_PER_IP_HOUR: "1" };
+			const publish = (who) => handle(req("POST", "/v1/spaces", { markdown: "# Hi", source: "mcp" }, { "x-pages-client-ip": who }), e, github().fetcher);
+			expect((await publish("5.5.5.5")).status).toBe(202);
+			expect((await publish("5.5.5.5")).status).toBe(429);
+			expect((await publish("6.6.6.6")).status).toBe(202);
+		} finally {
+			globalThis.caches = saved;
+		}
 	});
 });

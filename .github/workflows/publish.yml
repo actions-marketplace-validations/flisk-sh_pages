@@ -10,13 +10,7 @@ on:
     types: [opened, synchronize, reopened, labeled]
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: write
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: publish-${{ github.event.pull_request.number }}
@@ -24,6 +18,13 @@ concurrency:
 
 jobs:
   publish:
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      pages: write
+      id-token: write
     name: Check and publish
     if: github.event.action != 'labeled' || github.event.label.name == 'publish'
     runs-on: ubuntu-latest
@@ -36,11 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: main
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
+      - run: bun install --ignore-scripts --frozen-lockfile
       - id: publish
         run: bun scripts/publish-pr.ts
         env:
@@ -55,6 +57,13 @@ jobs:
   # The same build and deploy as deploy.yml, here so a published space is live without a second run starting.
   # It runs only when the publish job committed a new version; main's code only, nothing from the pull request.
   deploy:
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      pages: write
+      id-token: write
     name: Build and deploy
     needs: publish
     if: needs.publish.outputs.published == 'true'
@@ -65,7 +74,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.retry.outputs.page_url || steps.deployment.outputs.page_url }}
     defaults:
       run:
         working-directory: services/app/web
@@ -80,10 +89,19 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
+      - run: bun install --ignore-scripts --frozen-lockfile
       - run: bun run build
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: services/app/web/_site
+      # GitHub sometimes cannot yet see the artifact it has just stored ("Found 0 artifact(s)"), which left the new
+      # page off the site until the next deploy. One more try after a pause.
       - id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+        working-directory: .
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

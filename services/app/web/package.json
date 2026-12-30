@@ -1,6 +1,12 @@
 {
 	"name": "@pages/web",
 	"version": "0.0.1",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/flisk-sh/pages.git",
+		"directory": "services/app/web"
+	},
 	"type": "module",
 	"scripts": {
 		"dev": "bun run --watch src/index.ts",
@@ -15,15 +21,15 @@
 	},
 	"dependencies": {
 		"@flisk-sh/md2html": "github:flisk-sh/md2html#v0.1.0",
-		"hono": "^4.13.16"
+		"hono": "^5.0.2"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.4",
+		"@biomejs/biome": "^2.6.11",
 		"@resvg/resvg-js": "^2.6.2",
-		"@types/bun": "^1.4.2",
-		"@types/node": "^26.6.6",
+		"@types/bun": "^1.5.0",
+		"@types/node": "^26.6.12",
 		"happy-dom": "^21.0.4",
-		"playwright": "1.65.0",
-		"typescript": "^7.0.2"
+		"playwright": "1.66.1",
+		"typescript": "^7.1.2"
 	}
 }

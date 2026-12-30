@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
 import { createApp } from "../src/app";
 import { ASSETS } from "../src/assets.generated";
+import { ICONS as DELIVERED } from "../src/icons.generated";
 import { ICONS } from "../src/seo";
 import { SITE } from "../src/site";
 import { readSpaces } from "../src/spaces";
@@ -23,6 +24,10 @@ const page = async (path: string) => (await app.request(path)).text();
 const attr = (html: string, re: RegExp) => html.match(re)?.[1];
 
 describe("site.ts", () => {
+	it("names Flisk in the title of the home page", async () => {
+		expect(await page("/")).toMatch(/<title>[^<]*Flisk/);
+	});
+
 	it("keeps the tagline and description at lengths search results show whole", () => {
 		expect(SITE.tagline.length).toBeLessThanOrEqual(60);
 		expect(SITE.description.length).toBeGreaterThanOrEqual(110);
@@ -92,20 +97,33 @@ describe("files for crawlers", () => {
 		expect(robots).toContain("Sitemap: https://tool.test/sitemap.xml");
 	});
 
-	it("sitemap.xml lists the home page, about, each publisher and each space", async () => {
+	it("sitemap.xml is an index of the site's pages and one sitemap per publisher", async () => {
 		const res = await app.request("/sitemap.xml");
 		expect(res.headers.get("content-type")).toContain("application/xml");
 		const xml = await res.text();
-		expect(xml).toContain(
-			"<loc>https://tool.test/</loc><lastmod>2026-10-28</lastmod>",
+		expect(xml).toContain("<sitemapindex");
+		expect(xml).toContain("<loc>https://tool.test/sitemap-site.xml</loc>");
+		expect(xml).toContain("<loc>https://tool.test/@sam/sitemap.xml</loc>");
+	});
+
+	it("sitemap-site.xml lists the home page, about and each publisher", async () => {
+		const xml = await page("/sitemap-site.xml");
+		expect(xml).toMatch(
+			/<loc>https:\/\/tool\.test\/<\/loc>(<xhtml:link[^>]+>)+<lastmod>2026-10-28<\/lastmod>/,
 		);
 		expect(xml).toContain("<loc>https://tool.test/about</loc>");
+		expect(xml).toContain("<loc>https://tool.test/@sam/</loc>");
+	});
+
+	it("/@handle/sitemap.xml lists that publisher's spaces and sub-pages", async () => {
+		const xml = await page("/@sam/sitemap.xml");
 		expect(xml).toContain(
 			"<loc>https://tool.test/@sam/gpu-explainer/</loc><lastmod>2026-10-27</lastmod>",
 		);
-		expect(xml.match(/<url>/g)).toHaveLength(
-			2 + 1 + spaces.filter((s) => !s.unlisted).length + 1, // + sam/gpu-explainer/part-two/
+		expect(xml).toContain(
+			"<loc>https://tool.test/@sam/gpu-explainer/part-two/</loc>",
 		);
+		expect((await app.request("/@nobody/sitemap.xml")).status).toBe(404);
 	});
 
 	it("llms.txt, the manifest and security.txt", async () => {
@@ -134,5 +152,13 @@ describe("files for crawlers", () => {
 		expect(await res.text()).toContain(
 			'<meta name="robots" content="noindex">',
 		);
+	});
+});
+
+describe("icons", () => {
+	it("serves the icon files that flisk-sh/flisk-emoji delivers, and no others", () => {
+		const { "og.png": _share, ...icons } = ASSETS;
+		expect(icons).toEqual(DELIVERED);
+		expect(Object.keys(DELIVERED).length).toBe(6);
 	});
 });
